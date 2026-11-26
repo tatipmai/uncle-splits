@@ -1,0 +1,15 @@
+# The outside clock. A Sprite sleeps when idle and has no cron, so GitHub wakes it.
+# 23:00-23:45 UTC = 20:00-20:45 in Brazil. /tick is idempotent: the first call after
+# 20:00 sends the day's message, the rest do nothing. GitHub may run these a few minutes late.
+name: tick
+on:
+  schedule:
+    - cron: "0,15,30,45 23 * * *"
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - run: >
+          curl -fsS -X POST -H "X-Tick-Key: ${{ secrets.COACH_TICK_KEY }}"
+          "${{ secrets.COACH_URL }}/tick"
