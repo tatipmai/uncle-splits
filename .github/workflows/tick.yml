@@ -1,4 +1,6 @@
 # The outside clock. A Sprite sleeps when idle and has no cron, so GitHub wakes it.
+# 15:07-16:52 UTC = 12:07-13:52 in Brazil: the midday strength check (silent unless a strength
+# day has no strength session yet).
 # 23:07-02:52 UTC = 20:07-23:52 in Brazil, every 15 min. /tick is idempotent: the first call
 # after 20:00 sends the day's message, the rest do nothing. GitHub can skip scheduled runs or
 # start them hours late (26/11: three of four skipped, one ran 5 h late), so the window is wide
@@ -6,6 +8,7 @@
 name: tick
 on:
   schedule:
+    - cron: "7,22,37,52 15,16 * * *"
     - cron: "7,22,37,52 23,0,1,2 * * *"
   workflow_dispatch:
 jobs:

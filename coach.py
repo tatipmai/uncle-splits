@@ -17,6 +17,7 @@ Python standard library only. Commands:
   python3 coach.py serve                  HTTP server (run it as a Sprite service)
   python3 coach.py daily  [--date D] [--dry-run] [--send]
   python3 coach.py weekly [--date D] [--dry-run] [--send]
+  python3 coach.py midday [--date D] [--dry-run] [--send]   strength cobrança, only if due and not done
   python3 coach.py gateways | voices
 
 The uncle never prescribes training. He only comments on what already happened.
@@ -53,6 +54,11 @@ except Exception:  # no tz database: Brazil has had no daylight saving since 201
 DATA = Path(os.environ.get("COACH_DATA", Path.home() / "coach-data"))
 PORT = int(os.environ.get("COACH_PORT", "8080"))
 DAILY_AT = dtime.fromisoformat(os.environ.get("COACH_DAILY_AT", "20:00"))
+MIDDAY_AT = dtime.fromisoformat(os.environ.get("COACH_MIDDAY_AT", "12:00"))
+MIDDAY_UNTIL = dtime.fromisoformat(os.environ.get("COACH_MIDDAY_UNTIL", "15:00"))  # a late clock stays quiet after this
+# Weekdays (0 = Monday) she does strength. Her coach doesn't put it in TrainingPeaks, so it's set here.
+STRENGTH_DAYS = {int(x) for x in os.environ.get("COACH_STRENGTH_DAYS", "0,1,2,3,4").split(",") if x.strip()}
+STRENGTH_WORDS = re.compile(r"strength|for[çc]a|muscula|academia|gym|fortalec", re.I)
 ATHLETE = os.environ.get("COACH_ATHLETE", "Tati")
 GOAL = os.environ.get("COACH_GOAL", "an IRONMAN 70.3")
 MODEL = os.environ.get("COACH_MODEL", "claude-opus-5-5")
@@ -368,6 +374,13 @@ the difference.
 2 to 4 short sentences, under 60 words. Output only the message.
 """ + VOICE_TAGS
 
+MIDDAY_TASK = """It's the middle of her day. Today is a strength day and Garmin shows no strength session \
+yet. Today's facts so far are below as JSON. Write a short voice message doing cobrança about the missing \
+strength session: suspicious, funny, the uncle who noticed. You may mention what she already did today in \
+one phrase. Don't say what exercises, how long, when or how to do it: only that it isn't there yet and \
+you're watching. 1 to 3 short sentences, under 40 words. Output only the message.
+""" + VOICE_TAGS
+
 WEEKLY_TASK = """It's Sunday night. Below are the week's facts as JSON, including counts already computed. \
 Write the weekly summary voice message: how many sessions she did, how many matched the plan, how many \
 went harder than planned, and the week's running joke. Use only the given counts. Under 90 words, \
@@ -580,14 +593,47 @@ def run_job(kind: str, day: date | None = None, *, dry_run: bool = False, send: 
     return text
 
 
+def strength_due(facts: dict, day: date) -> bool:
+    return day.weekday() in STRENGTH_DAYS or bool(STRENGTH_WORDS.search(facts.get("plan_from_trainingpeaks_screenshot") or ""))
+
+
+def run_midday(day: date | None = None, *, dry_run: bool = False, send: bool = True) -> str | None:
+    """Midday cobrança: only on a strength day with no strength session in Garmin yet. Otherwise silent."""
+    day = day or today()
+    facts = daily_facts(day)
+    done = any(a["sport"] == "strength" for a in facts["activities"])
+    if dry_run:
+        print(json.dumps({"strength_due": strength_due(facts, day), "strength_done": done,
+                          "activities": facts["activities"]}, ensure_ascii=False, indent=1))
+    if done or not strength_due(facts, day):
+        log("midday: nothing to say", "(strength done)" if done else "(not a strength day)")
+        if send and not dry_run:
+            update_state(last_midday=day.isoformat())
+        return None
+    text = write(MIDDAY_TASK, facts)
+    if not text:
+        return None
+    chat = state().get("chat_id")
+    if send and chat and not dry_run:
+        send_voice(chat, text)
+        update_state(last_midday=day.isoformat())
+        remember("assistant", f"(midday voice message) {untag(text)}")
+    return text
+
+
 def tick() -> list:
     """Called by the outside clock several times around the daily time. Safe to call often."""
     now = datetime.now(TZ)
     s = state()
     done: list = []
-    if not s.get("chat_id") or now.time() < DAILY_AT:
+    if not s.get("chat_id"):
         return done
     d = now.date().isoformat()
+    if MIDDAY_AT <= now.time() < MIDDAY_UNTIL and s.get("last_midday") != d and not over_budget():
+        run_midday()
+        done.append("midday")
+    if now.time() < DAILY_AT:
+        return done
     if s.get("last_daily") != d and over_budget():
         send_text(s["chat_id"], "No roast tonight: this month's Claude allowance is used up. Back on the 1st.")
         update_state(last_daily=d)
@@ -784,11 +830,13 @@ class Handler(BaseHTTPRequestHandler):
             except json.JSONDecodeError:
                 return
             threading.Thread(target=handle_update, args=(update,), daemon=True).start()
-        elif path in ("/tick", "/run/daily", "/run/weekly"):
+        elif path in ("/tick", "/run/daily", "/run/weekly", "/run/midday"):
             if not secrets.compare_digest(self.headers.get("X-Tick-Key", ""), c.get("tick_key", "-")):
                 return self._reply(403)
             if path == "/tick":
                 in_background(tick)
+            elif path == "/run/midday":
+                in_background(run_midday)
             else:
                 in_background(run_job, path.rsplit("/", 1)[-1])
             self._reply(202, "accepted\n")
@@ -841,6 +889,10 @@ def main(argv: list) -> None:
         set_webhook(rest[0])
     elif cmd == "serve":
         serve()
+    elif cmd == "midday":
+        text = run_midday(day, dry_run="--dry-run" in rest, send="--send" in rest)
+        if text:
+            print("\n" + text)
     elif cmd in ("daily", "weekly"):
         text = run_job(cmd, day, dry_run="--dry-run" in rest, send="--send" in rest)
         if text:

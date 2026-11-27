@@ -5,6 +5,7 @@ A weird uncle who reads your Garmin every evening and roasts you on Telegram, by
 - Did the workout as planned: suspicious praise.
 - Planned zone 1, spent 20 minutes in zone 4: he noticed.
 - Skipped it: he wants to know where you were.
+- Strength day and no strength session by lunchtime: a short midday cobrança (`COACH_STRENGTH_DAYS`, Mon–Fri by default). Done, or not a strength day: silence.
 - Reply with your excuse (text or voice) and he judges it.
 - Send a screenshot of your TrainingPeaks week and he learns the plan.
 - Sunday night: the week in numbers, plus the running joke.
@@ -17,7 +18,7 @@ Every outside call goes through Sprite **connectors**, so the code never holds a
 ## How it fits together
 
 ```
-GitHub Actions (20:00) ──POST /tick──▶ Sprite: coach.py ──▶ connector: garmin      (Garmin Personal API)
+GitHub Actions (12:00, 20:00) ──POST /tick──▶ Sprite: coach.py ──▶ connector: garmin      (Garmin Personal API)
 Telegram ──webhook──▶ Sprite        │                    ──▶ connector: anthropic   (Claude writes the roast)
                                     │                    ──▶ connector: elevenlabs  (the uncle's voice, your voice notes)
                                     └────────────────────▶ connector: telegram(-files) (send / download)
