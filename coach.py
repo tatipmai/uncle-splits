@@ -34,6 +34,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -130,14 +131,20 @@ class HttpError(Exception):
 def http(method: str, url: str, *, body: bytes | None = None, headers: dict | None = None,
          timeout: int = 60) -> bytes:
     h = {"User-Agent": UA, **(headers or {})}
-    req = urllib.request.Request(url, data=body, method=method, headers=h)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
-    except urllib.error.HTTPError as e:
-        raise HttpError(e.code, e.read()) from None
-    except urllib.error.URLError as e:
-        raise HttpError(0, str(e.reason).encode()) from None
+    # Reads (GET) are retried when the connection drops; writes are not, so nothing is sent twice.
+    tries = 3 if method == "GET" else 1
+    for attempt in range(tries):
+        req = urllib.request.Request(url, data=body, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            raise HttpError(e.code, e.read()) from None
+        except (urllib.error.URLError, OSError) as e:
+            if attempt + 1 == tries:
+                raise HttpError(0, str(getattr(e, "reason", e)).encode()) from None
+            time.sleep(1 + 2 * attempt)
+    raise AssertionError("unreachable")
 
 
 def http_json(method: str, url: str, payload=None, headers: dict | None = None, timeout: int = 60):
@@ -743,7 +750,11 @@ def handle_update(update: dict) -> None:
             update_state(chat_id=chat_id)
             send_text(chat_id, "Paired. " + HELP)
         return
-    hold(True)
+    try:
+        busy = "record_voice" if text.startswith(("/today", "/week")) else "typing"
+        tg("sendChatAction", {"chat_id": chat_id, "action": busy})  # shows "typing…" while he thinks
+    except Exception:
+        pass
     try:
         if over_budget():
             send_text(chat_id, f"Your uncle spent this month's allowance (US${CLAUDE_MONTHLY_USD:.0f} of Claude). "
@@ -776,22 +787,30 @@ def handle_update(update: dict) -> None:
     except Exception:
         log("update failed:\n" + traceback.format_exc())
         send_text(chat_id, "Something broke on my side. Not your fault. This time.")
-    finally:
-        hold(False)
 
 
 # ------------------------------------------------------------------ server
 
-def in_background(fn, *args) -> None:
+def in_background(fn, *args, lock: bool = True) -> None:
+    """Run fn in a thread. The keep-awake hold is taken here, before the caller answers the
+    request: once the HTTP reply goes out the Sprite may pause, freezing a thread that had
+    not taken its hold yet (Tati's excuse waited 2 minutes for that, 28/11)."""
+    name = "job-" + uuid.uuid4().hex[:8]
+    hold(True, name)
+
     def run():
-        hold(True, "job")
+        started = datetime.now(TZ)
         try:
-            with LOCK:
+            if lock:
+                with LOCK:
+                    fn(*args)
+            else:
                 fn(*args)
         except Exception:
             log("job failed:\n" + traceback.format_exc())
         finally:
-            hold(False, "job")
+            hold(False, name)
+            log(f"{getattr(fn, '__name__', 'job')} took {(datetime.now(TZ) - started).total_seconds():.0f} s")
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -824,12 +843,12 @@ class Handler(BaseHTTPRequestHandler):
             if not secrets.compare_digest(self.headers.get("X-Telegram-Bot-Api-Secret-Token", ""),
                                           c.get("webhook_secret", "-")):
                 return self._reply(403)
-            self._reply(200, "ok")
             try:
                 update = json.loads(body)
             except json.JSONDecodeError:
-                return
-            threading.Thread(target=handle_update, args=(update,), daemon=True).start()
+                return self._reply(200, "ok")
+            in_background(handle_update, update, lock=False)  # takes the hold before we answer
+            self._reply(200, "ok")
         elif path in ("/tick", "/run/daily", "/run/weekly", "/run/midday"):
             if not secrets.compare_digest(self.headers.get("X-Tick-Key", ""), c.get("tick_key", "-")):
                 return self._reply(403)
